@@ -24,14 +24,14 @@ def _tenant_row(*, ec: bool | None = False, **overrides):
 
 class SemanticCatalogTests(unittest.TestCase):
     def test_compiled_catalog_has_expected_profile_counts(self):
-        self.assertEqual(semantic_catalog.version, "1.1.0")
+        self.assertEqual(semantic_catalog.version, "1.2.0")
         self.assertEqual(
             semantic_catalog.profiles["non_ecommerce"]["metric_count"],
             80,
         )
         self.assertEqual(
             semantic_catalog.profiles["ecommerce"]["metric_count"],
-            95,
+            97,
         )
         total_users = semantic_catalog.profiles["non_ecommerce"]["metrics"][
             "total_users"
@@ -172,7 +172,7 @@ class SemanticCatalogTests(unittest.TestCase):
             )
 
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["semantic"]["catalog_version"], "1.1.0")
+        self.assertEqual(result["semantic"]["catalog_version"], "1.2.0")
         self.assertEqual(result["semantic"]["profile"], "non_ecommerce")
         self.assertEqual(
             result["semantic"]["profile_resolution"],
@@ -429,7 +429,7 @@ class SemanticCatalogTests(unittest.TestCase):
         self.assertFalse(first_query["cache_hit"])
         self.assertEqual(first_query["bytes_processed"], 3_000_000)
         self.assertEqual(first_query["bytes_billed"], 2_000_000)
-        self.assertEqual(first_query["catalog_version"], "1.1.0")
+        self.assertEqual(first_query["catalog_version"], "1.2.0")
 
     def test_failed_metric_query_keeps_structured_provenance(self):
         registry_job = Mock()

@@ -1,6 +1,6 @@
 # Semantic catalog
 
-`catalog.v1.json` 是由兩份 GA4 指標定義 CSV 編譯出的 runtime artifact，請勿手動修改。
+`catalog.v1.json` 是由兩份 GA4 指標定義 CSV 與版控中的 `ecommerce-copurchase.csv` 編譯出的 runtime artifact，請勿手動修改。
 
 Builder 會：
 

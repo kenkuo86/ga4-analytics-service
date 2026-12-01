@@ -1,5 +1,5 @@
 {
-  "catalog_version": "1.1.0",
+  "catalog_version": "1.2.0",
   "dimensions": {
     "country": {
       "label": "國家",
@@ -86,7 +86,7 @@
       "type": "string"
     }
   },
-  "generated_on": "2026-08-28",
+  "generated_on": "2026-12-01",
   "models": {
     "mar_ga_events": {
       "default_time_dimension": "event_date",
@@ -107,7 +107,7 @@
   },
   "profiles": {
     "ecommerce": {
-      "metric_count": 95,
+      "metric_count": 97,
       "metrics": {
         "aov": {
           "category": "derived",
@@ -1586,6 +1586,32 @@
             "expr": "items.item_revenue"
           }
         },
+        "item_pair_order_count": {
+          "category": "simple",
+          "contexts": [
+            {
+              "chart": "共購商品組合排行",
+              "label": "共購商品組合排行",
+              "page": "共購 共購組合"
+            }
+          ],
+          "dimensions": [],
+          "filter": "event_name = 'purchase'",
+          "generation_note": "每組商品在同一筆訂單只計一次。回傳含前 20 名的 item_pairs 陣列，依訂單數及商品 ID 排序。",
+          "group_by_sql": "",
+          "label": "共購商品組合排行",
+          "main_metric": "item_pair_order_count",
+          "metric_id": "item_pair_order_count",
+          "model": "mar_ga_events",
+          "order_by_sql": "",
+          "sql_template": "WITH purchase_events AS (\n  SELECT\n    NULLIF(TRIM(transaction_id), '') AS order_id,\n    items\n  FROM `ga4_bq_id.ga4_mar.mar_ga_events`\n  WHERE event_name = 'purchase'\n    AND event_date BETWEEN DATE 'start_date' AND DATE 'end_date'\n),\nsnapshots AS (\n  SELECT\n    order_id,\n    ARRAY(\n      SELECT DISTINCT COALESCE(NULLIF(TRIM(item.item_id), ''), '(not set)') AS sku\n      FROM UNNEST(items) AS item\n      ORDER BY sku\n    ) AS skus\n  FROM purchase_events\n  WHERE order_id IS NOT NULL AND LOWER(order_id) != '(not set)'\n),\norders AS (\n  SELECT\n    order_id,\n    ANY_VALUE(skus) AS skus,\n    COUNT(DISTINCT TO_JSON_STRING(skus)) = 1\n      AND LOGICAL_AND(\n        ARRAY_LENGTH(skus) > 0 AND NOT EXISTS (\n          SELECT 1 FROM UNNEST(skus) AS sku WHERE LOWER(sku) = '(not set)'\n        )\n      ) AS is_eligible\n  FROM snapshots\n  GROUP BY order_id\n),\nitem_names AS (\n  SELECT TRIM(item.item_id) AS sku,\n    MIN(NULLIF(TRIM(item.item_name), '')) AS item_name\n  FROM purchase_events\n  JOIN orders USING (order_id)\n  CROSS JOIN UNNEST(items) AS item\n  WHERE is_eligible AND LOWER(TRIM(item.item_name)) != '(not set)'\n  GROUP BY sku\n),\npair_counts AS (\n  SELECT item_a_id, item_b_id, COUNT(*) AS order_count\n  FROM orders\n  CROSS JOIN UNNEST(skus) AS item_a_id\n  CROSS JOIN UNNEST(skus) AS item_b_id\n  WHERE is_eligible AND item_a_id < item_b_id\n  GROUP BY item_a_id, item_b_id\n)\nSELECT ARRAY(\n  SELECT AS STRUCT\n    item_a_id,\n    a.item_name AS item_a_name,\n    item_b_id,\n    b.item_name AS item_b_name,\n    order_count\n  FROM pair_counts\n  LEFT JOIN item_names AS a ON item_a_id = a.sku\n  LEFT JOIN item_names AS b ON item_b_id = b.sku\n  ORDER BY order_count DESC, item_a_id, item_b_id\n  LIMIT 20\n) AS item_pairs",
+          "status": "published",
+          "type_params": {
+            "agg": "count",
+            "agg_time_dimension": "event_date",
+            "expr": "order_id"
+          }
+        },
         "item_revenue_by_item": {
           "category": "simple",
           "contexts": [
@@ -1612,6 +1638,34 @@
             "agg": "sum",
             "agg_time_dimension": "event_date",
             "expr": "items.item_revenue"
+          }
+        },
+        "multi_item_order_rate": {
+          "category": "derived",
+          "contexts": [
+            {
+              "chart": "多商品訂單率",
+              "label": "多商品訂單率",
+              "page": "共購分析"
+            }
+          ],
+          "dimensions": [],
+          "filter": "event_name = 'purchase'",
+          "generation_note": "依去重後訂單的不同商品 ID 計算，分母為可分析訂單。比例為 0–1，無可分析訂單時為 NULL。",
+          "group_by_sql": "",
+          "label": "多商品訂單率",
+          "main_metric": "multi_item_order_rate",
+          "metric_id": "multi_item_order_rate",
+          "model": "mar_ga_events",
+          "order_by_sql": "",
+          "sql_template": "WITH purchase_events AS (\n  SELECT\n    NULLIF(TRIM(transaction_id), '') AS order_id,\n    items\n  FROM `ga4_bq_id.ga4_mar.mar_ga_events`\n  WHERE event_name = 'purchase'\n    AND event_date BETWEEN DATE 'start_date' AND DATE 'end_date'\n),\nsnapshots AS (\n  SELECT\n    order_id,\n    ARRAY(\n      SELECT DISTINCT COALESCE(NULLIF(TRIM(item.item_id), ''), '(not set)') AS sku\n      FROM UNNEST(items) AS item\n      ORDER BY sku\n    ) AS skus\n  FROM purchase_events\n  WHERE order_id IS NOT NULL AND LOWER(order_id) != '(not set)'\n),\norders AS (\n  SELECT\n    order_id,\n    ANY_VALUE(skus) AS skus,\n    COUNT(DISTINCT TO_JSON_STRING(skus)) = 1\n      AND LOGICAL_AND(\n        ARRAY_LENGTH(skus) > 0 AND NOT EXISTS (\n          SELECT 1 FROM UNNEST(skus) AS sku WHERE LOWER(sku) = '(not set)'\n        )\n      ) AS is_eligible\n  FROM snapshots\n  GROUP BY order_id\n)\nSELECT\n  COUNT(*) AS identified_order_count,\n  (SELECT COUNT(*) FROM purchase_events WHERE order_id IS NULL\n     OR LOWER(order_id) = '(not set)') AS events_missing_order_id,\n  COUNT(IF(is_eligible, 1, NULL)) AS eligible_order_count,\n  COUNT(IF(is_eligible AND ARRAY_LENGTH(skus) >= 2, 1, NULL)) AS multi_item_order_count,\n  SAFE_DIVIDE(\n    COUNT(IF(is_eligible AND ARRAY_LENGTH(skus) >= 2, 1, NULL)),\n    COUNT(IF(is_eligible, 1, NULL))\n  ) AS multi_item_order_rate\nFROM orders",
+          "status": "published",
+          "type_params": {
+            "expr": "multi_item_order_count / eligible_order_count",
+            "input_metrics": [
+              "multi_item_order_count",
+              "eligible_order_count"
+            ]
           }
         },
         "new_customer_ratio_by_item": {
@@ -2839,8 +2893,8 @@
           }
         }
       },
-      "published_metric_count": 95,
-      "source_row_count": 106
+      "published_metric_count": 97,
+      "source_row_count": 108
     },
     "non_ecommerce": {
       "metric_count": 80,
@@ -5161,6 +5215,10 @@
     "ecommerce": {
       "name": "WayKen Analytics 報表指標 & 計算方式盤點 - 電商_統一指標.csv",
       "sha256": "afe1e5ec7c3c84699e00866af01ea0c1a341f1fe2a2e2de97217b85bd8d16987"
+    },
+    "ecommerce_supplement": {
+      "name": "ecommerce-copurchase.csv",
+      "sha256": "e7ef5e04ce06b5b58b03cb6e1bdda5cc5976a5307359c1940286a8f90222acc8"
     },
     "non_ecommerce": {
       "name": "WayKen Analytics 報表指標 & 計算方式盤點 - 非電商_統一指標.csv",

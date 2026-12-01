@@ -176,7 +176,7 @@ MCP tool 直接傳 `include_query=true`。REST `GET /traffic-summary` 使用同�
 指標定義的資料流如下：
 
 ```text
-指標定義 CSV / Google Sheet
+指標定義 CSV / Google Sheet + semantic/ecommerce-copurchase.csv
   -> build_semantic_catalog.py（正規化、衝突與 SQL 安全檢查）
   -> semantic/catalog.v1.json（Git 版控的發布產物）
   -> search_ga4_metrics / query_ga4
@@ -201,7 +201,7 @@ python scripts/build_semantic_catalog.py \
   --non-ecommerce /path/to/non-ecommerce.csv \
   --ecommerce /path/to/ecommerce.csv \
   --output semantic/catalog.v1.json \
-  --catalog-version 1.1.0
+  --catalog-version 1.2.0
 ```
 
 發布前，以一個已授權且具有完整 schema 的客戶 dry-run 所有已發布指標：
@@ -232,6 +232,24 @@ access token 交換為 runtime service account token，不會寫入報告。
 Runtime BigQuery client 可透過 `BIGQUERY_BILLING_PROJECT` 明確指定 query job
 與計費專案；PoC 部署設為 `ga4-reports-dev`。該變數未設定或只有空白時，
 程式會維持原有行為，使用 Application Default Credentials 推斷的 project。
+
+## 電商共購分析
+
+可在 Connector 詢問「查某客戶近 30 天的多商品訂單率與共購商品組合排行」。
+兩個指標均使用 `mar_ga_events` 的 `purchase` 事件與查詢日期範圍。
+
+- `multi_item_order_rate` 回傳有訂單 ID 的訂單數、缺少有效訂單 ID 的事件數、
+  可分析訂單數、多商品訂單數及 0–1 的比例。無可分析訂單時，比例為 `null`。
+- `item_pair_order_count` 的 `item_pairs` 陣列列出前 20 組商品，依同單訂單數及商品 ID
+  排序。每對商品在同一筆訂單只計一次，同款買幾件都視為一種商品。
+
+共購以去重的 `transaction_id` 與不同的 `item_id` 為準。空商品陣列、缺商品 ID、
+同訂單的重複事件商品組合互相矛盾，都會排除於可分析訂單之外。商品計入以
+`purchase.items` 中記錄的商品為準，包含零元品項，未扣除後續退貨。實際加購分析需要
+可辨識加購身分的資料。查詢期間與成本仍適用下方的共用政策。
+
+本機 SQL 驗收可先用 `python -m pip install -r requirements-test.txt` 安裝測試工具，
+再執行 `python -m unittest discover -s tests -v`。
 
 ## Query cost policy
 

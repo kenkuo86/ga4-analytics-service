@@ -79,8 +79,10 @@ and the semantic catalog; it never queries the tenant registry or BigQuery.
 Google Ads or Meta/Facebook Ads performance, SEO keyword ranking, external CRM
 or lead-list data, arbitrary SQL, weather, and write operations are unsupported.
 GA4 generate_lead and lead-conversion events remain valid catalog metrics. A
-fuzzy catalog hit alone never proves support: GA4 traffic summary or an explicit
-GA4 metric request is required. Follow the returned resolution and next_action;
+fuzzy catalog hit alone never proves support. Published ecommerce co-purchase
+metrics cover multi-item orders and item pairs. Search by the returned metric
+IDs when resolving these requests. Actual checkout add-ons require separate
+evidence. Follow the returned resolution and next_action;
 do not replace an unsupported result with general knowledge or inferred customer
 data.
 """.strip(),
@@ -173,8 +175,8 @@ means follow next_action. For example, Google Ads or Meta/Facebook Ads
 performance, SEO keyword ranking, external CRM or lead-list records, arbitrary
 SQL, weather, and data modification are unsupported. Published GA4
 generate_lead and lead-conversion event metrics are supported. GA4 traffic
-summary and explicit GA4 metric requests with published semantic catalog
-candidates are supported. A request such as "traffic" or "analyze SEO
+summary, explicit GA4 metric requests with published catalog candidates, and
+recognized ecommerce co-purchase requests are supported. A request such as "traffic" or "analyze SEO
 performance" needs clarification; a fuzzy catalog hit by itself must never be
 treated as proof that a request is supported. Resolve every affirmative part of
 a mixed request before accepting a catalog hit. Honor explicit exclusions such
@@ -188,7 +190,10 @@ customer list with a registry spreadsheet link.
 For analytics beyond traffic_summary, first use search_ga4_metrics to find the
 published metric IDs in the versioned semantic catalog, then call query_ga4
 with only those IDs. Catalog metrics may include source, medium, campaign,
-content, conversion, and ecommerce analyses. Never invent a metric ID or SQL.
+content, conversion, and ecommerce analyses. For ecommerce, describe
+multi_item_order_rate as the share of analyzable orders with distinct items
+and item_pair_order_count as items purchased together. Do not report them as
+actual add-on rates or rankings. Never invent a metric ID or SQL.
 query_ga4 resolves ecommerce versus non-ecommerce from the tenant registry ec
 field; never ask the user to identify the site type. Never ask the user for a
 project ID or dataset ID to work around a missing capability.
@@ -242,7 +247,7 @@ SUPPORTED_CAPABILITIES = (
     {
         "capability_id": "ga4_semantic_metrics",
         "label": "已發布的 GA4 metrics",
-        "description": "搜尋並查詢 semantic catalog 中已發布的唯讀 GA4 metrics；需要時可提供 query provenance。",
+        "description": "搜尋並查詢 semantic catalog 中已發布的唯讀 GA4 metrics，包含電商多商品訂單率與共購商品組合；需要時可提供 query provenance。",
         "data_source": "ga4",
         "tools": ("search_ga4_metrics", "query_ga4"),
     },
@@ -251,6 +256,7 @@ SUPPORTED_CAPABILITIES = (
 
 CONSENT_LIMITATIONS = (
     "GA4 semantic catalog 中已發布的唯讀 metrics。",
+    "電商共購指標描述同單商品。實際加購分析需要能辨識加購身分的資料。",
     "traffic_summary 只接受一個使用者指定的 current period；前期由 report contract 隱含產生。",
     "客戶、profile、project 與 dataset 只能由 tenant registry 解析。",
     "日期、單一 job、request 合計、timeout 與每日 BigQuery quota 均有服務端限制。",
@@ -434,6 +440,17 @@ class CapabilityRegistry:
             ),
         )
 
+        self._copurchase_metric_patterns = {
+            "multi_item_order_rate": re.compile(
+                r"多商品訂單|多品訂單|multi[ -]item orders?"
+            ),
+            "item_pair_order_count": re.compile(
+                r"共購|同單商品組合|co[ -]?purchas(?:e|es|ing)|items purchased together"
+            ),
+        }
+        self._actual_addon_pattern = re.compile(
+            r"加購(?:率|比例|品|商品|分析)|add[ -]on (?:rate|products?|items?|analysis)"
+        )
         self._explicit_ga4_pattern = re.compile(r"ga\s*4|google\s*analytics")
         ga4_lead_metric = (
             r"(?:generate[_\s-]?leads?|lead\s+(?:conversions?|events?)|"
@@ -683,9 +700,13 @@ class CapabilityRegistry:
             include_previous_comparison=is_traffic_request,
         )
         period_result = period_intent.as_dict()
+        copurchase_metric_ids = self._copurchase_metric_ids(normalized_request)
+        addon_requested = bool(self._actual_addon_pattern.search(normalized_request))
         has_ga4_data_request = bool(
             self._explicit_ga4_pattern.search(normalized_request)
             or is_traffic_request
+            or copurchase_metric_ids
+            or addon_requested
         )
         if has_ga4_data_request and period_intent.outcome in {
             "needs_clarification",
@@ -724,6 +745,19 @@ class CapabilityRegistry:
                 next_action={
                     "type": "ask_user",
                     "question": f"請重新選擇不超過 {max_days} 天的完整期間。",
+                },
+                period=period_result,
+            )
+
+        if addon_requested:
+            return self._resolution(
+                request=request,
+                resolution="needs_clarification",
+                reason_code="addon_role_unavailable",
+                message="實際加購需要能辨認加購身分的訂單明細，目前已發布的是共購指標。",
+                next_action={
+                    "type": "ask_user",
+                    "question": "可以改看多商品訂單率和共購商品組合嗎？",
                 },
                 period=period_result,
             )
@@ -779,8 +813,8 @@ class CapabilityRegistry:
                 period=period_result,
             )
 
-        if self._explicit_ga4_pattern.search(normalized_request):
-            catalog_query = normalized_request
+        if self._explicit_ga4_pattern.search(normalized_request) or copurchase_metric_ids:
+            catalog_query = " ".join([normalized_request, *copurchase_metric_ids])
             if is_ga4_lead_metric:
                 catalog_query = f"{catalog_query} generate_lead"
             if is_ga4_ads_attribution:
@@ -794,12 +828,20 @@ class CapabilityRegistry:
             search_result = self.catalog.search(catalog_query, limit=10)
         else:
             search_result = {"metrics": []}
+        published_ids = {metric["metric_id"] for metric in search_result["metrics"]}
+        copurchase_supported = bool(copurchase_metric_ids) and set(
+            copurchase_metric_ids
+        ).issubset(published_ids)
         if search_result["metrics"] and (
-            is_ga4_lead_metric
+            copurchase_supported
+            or is_ga4_lead_metric
             or is_ga4_ads_attribution
             or is_ga4_crm_attribution
             or is_ga4_site_search
-            or self._has_catalog_match(normalized_request, search_result["metrics"])
+            or (
+                not copurchase_metric_ids
+                and self._has_catalog_match(normalized_request, search_result["metrics"])
+            )
         ):
             return self._resolution(
                 request=request,
@@ -843,6 +885,13 @@ class CapabilityRegistry:
             result = result[: trailing_separator.start()]
         return result.strip(" ，,。；;")
 
+    def _copurchase_metric_ids(self, request: str) -> list[str]:
+        return [
+            metric_id
+            for metric_id, pattern in self._copurchase_metric_patterns.items()
+            if pattern.search(request)
+        ]
+
     def _unresolved_mixed_clause(
         self,
         request: str,
@@ -855,6 +904,7 @@ class CapabilityRegistry:
 
         if not (
             self._explicit_ga4_pattern.search(request)
+            or self._copurchase_metric_ids(request)
             or re.search(r"流量摘要|traffic\s+summary", request)
         ):
             return None
@@ -880,6 +930,8 @@ class CapabilityRegistry:
                 today=today,
                 include_previous_comparison=include_previous_comparison,
             )
+            if self._copurchase_metric_ids(catalog_clause):
+                continue
             candidates = self.catalog.search(catalog_clause, limit=10)["metrics"]
             if not candidates or not self._has_complete_catalog_match(
                 catalog_clause, candidates
