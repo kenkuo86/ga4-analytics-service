@@ -235,7 +235,8 @@ Runtime BigQuery client 可透過 `BIGQUERY_BILLING_PROJECT` 明確指定 query 
 
 ## 電商共購分析
 
-可在 Connector 詢問「查某客戶近 30 天的多商品訂單率與共購商品組合排行」。
+可在 Connector 詢問「查『客戶正式名稱』近 30 天的多商品訂單率與共購商品組合排行」。
+預檢使用引號辨識客戶名稱。若同時要求額外篩選、分組或其他分析，服務會要求確認能查的範圍。
 兩個指標均使用 `mar_ga_events` 的 `purchase` 事件與查詢日期範圍。
 
 - `multi_item_order_rate` 回傳有訂單 ID 的訂單數、缺少有效訂單 ID 的事件數、

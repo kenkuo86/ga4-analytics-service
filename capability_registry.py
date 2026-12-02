@@ -24,6 +24,7 @@ from semantic_catalog import SemanticCatalog, semantic_catalog
 
 
 CAPABILITY_REGISTRY_VERSION = "1.2.1"
+_COPURCHASE_PERIOD_MARKER = "\ue002"
 
 
 def _active_query_policy(policy: Any = None) -> Any:
@@ -80,7 +81,10 @@ Google Ads or Meta/Facebook Ads performance, SEO keyword ranking, external CRM
 or lead-list data, arbitrary SQL, weather, and write operations are unsupported.
 GA4 generate_lead and lead-conversion events remain valid catalog metrics. A
 fuzzy catalog hit alone never proves support. Published ecommerce co-purchase
-metrics cover multi-item orders and item pairs. Search by the returned metric
+metrics cover multi-item orders and item pairs. In a co-purchase preflight,
+put the single known customer name in quotes (use an explicit customer label
+for a separate clause or a name following the metric) and keep every requested filter,
+grouping and other analysis in the request. Search by the returned metric
 IDs when resolving these requests. Actual checkout add-ons require separate
 evidence. Follow the returned resolution and next_action;
 do not replace an unsupported result with general knowledge or inferred customer
@@ -459,20 +463,32 @@ class CapabilityRegistry:
             rf"""(?<!以)[和跟及]\s*(?=[「『"']?(?:{copurchase_terms}))"""
         )
         self._copurchase_output_pattern = re.compile(
-            r"(?:請\s*)?(?:(?:列出|顯示|附上|提供)\s*)?"
-            r"(?:可分析訂單數|多商品訂單數|(?:每組商品的)?同單次數)"
+            r"(?:請\s*)?(?:(?:並)?(?:列出|顯示|附上|提供)\s*)?"
+            r"(?:可分析訂單數|多商品訂單數|(?:每組(?:商品的)?)?同單次數)"
         )
-        self._copurchase_unavailable_context = re.compile(
-            r"庫存|進貨成本|採購成本|"
-            r"(?:按|依|按照)\s*(?:裝置|渠道|流量來源|活動|地區|國家|月份|日期)|"
-            r"(?:按|依|按照)[^，。]{1,24}(?:分組|分類|拆分)|"
-            r"(?:根據|依據|使用|採用|用)(?!\s*(?:ga\s*4|google\s*analytics))"
-            r"[^，。]{1,40}(?:推估|估算|推算)|"
-            r"\b(?:inventory|supplier costs?|group(?:ed)? by|breakdown by|"
-            r"by (?:device|country|campaign|source|medium|date|month))\b"
+        quoted_name = r"""(?:「[^」]+」|『[^』]+』|"[^"]+"|“[^”]+”)"""
+        self._copurchase_quoted_name = re.compile(quoted_name)
+        customer_label = r"(?:客戶|店家|租戶|customer|client|tenant)\s*[:：]?"
+        leading_words = (
+            rf"(?:(?:請|幫我|我想|我要|給我|只|用|查詢|查看|查|看|分析|列出|"
+            rf"{ga4_source}|(?:show|query|check|find|please|what|were|was|are|is|the)\b)\s*)*"
         )
-        self._copurchase_customer_suffix = re.compile(
-            r"for\s+[\w &.'’()「」-]+(?:\s+in(?:\s+the)?)?"
+        period = (
+            r"(?:(?:日期\s*[:：]|在|於|in(?:\s+the)?\b|during\b|from\b|on\b)\s*)?"
+            rf"{_COPURCHASE_PERIOD_MARKER}(?:\s*之間)?"
+        )
+        context_words = rf"(?:(?:的|{period})\s*)*"
+        self._copurchase_clause_pattern = re.compile(
+            rf"""{leading_words}{context_words}{leading_words}"""
+            rf"""(?:(?:{customer_label}\s*)?(?P<prefix_customer>{quoted_name})\s*"""
+            rf"""{context_words})?"""
+            rf"""(?:[「『"'“]?(?:{copurchase_terms})[」』"'”]?)"""
+            rf"""(?:\s*(?:for\s+)?{customer_label}\s*(?P<suffix_customer>{quoted_name}))?"""
+            rf"""\s*{context_words}(?:嗎|呢|是多少|有多少|有哪些|是什麼)?"""
+        )
+        self._copurchase_context_clause_pattern = re.compile(
+            rf"(?:(?:for\s+)?{customer_label}\s*(?P<customer>{quoted_name})\s*)?"
+            rf"{context_words}"
         )
         addon_terms = (
             r"加購(?:率|比例|品|商品|分析)|add[ -]on (?:rate|products?|items?|analysis)"
@@ -844,7 +860,12 @@ class CapabilityRegistry:
                 message="部分請求無法由本機 GA4 capability metadata 確認支援。",
                 next_action={
                     "type": "ask_user",
-                    "question": f"請確認是否只查 GA4；無法確認的部分：{unresolved_clause}",
+                    "question": (
+                        "共購可依客戶與日期查詢。請將客戶名稱加上引號，"
+                        f"並確認是否只查共購指標。無法確認的部分：{unresolved_clause}"
+                        if copurchase_metric_ids
+                        else f"請確認是否只查 GA4；無法確認的部分：{unresolved_clause}"
+                    ),
                 },
                 period=period_result,
             )
@@ -933,11 +954,23 @@ class CapabilityRegistry:
             result = result[: trailing_separator.start()]
         return result.strip(" ，,。；;")
 
+    def _is_quoted_copurchase_metric(self, quoted: str) -> bool:
+        return any(
+            pattern.fullmatch(quoted[1:-1].strip())
+            for pattern in self._copurchase_metric_patterns.values()
+        )
+
     def _copurchase_metric_ids(self, request: str) -> list[str]:
+        metric_text = self._copurchase_quoted_name.sub(
+            lambda match: (
+                match.group() if self._is_quoted_copurchase_metric(match.group()) else " "
+            ),
+            request,
+        )
         return [
             metric_id
             for metric_id, pattern in self._copurchase_metric_patterns.items()
-            if pattern.search(request)
+            if pattern.search(metric_text)
         ]
 
     def _unresolved_mixed_clause(
@@ -965,9 +998,30 @@ class CapabilityRegistry:
         if len(clauses) < 2 and not copurchase_requested:
             return None
 
+        customers: set[str] = set()
         for clause in clauses:
-            if copurchase_requested and self._copurchase_unavailable_context.search(clause):
-                return clause
+            if copurchase_requested:
+                residue = self._without_resolved_period_context(
+                    clause,
+                    policy=policy,
+                    today=today,
+                    include_previous_comparison=include_previous_comparison,
+                    period_replacement=_COPURCHASE_PERIOD_MARKER,
+                ).strip(" \t！？?!")
+                if self._copurchase_output_pattern.fullmatch(residue):
+                    continue
+                match = (
+                    self._copurchase_clause_pattern.fullmatch(residue)
+                    or self._copurchase_context_clause_pattern.fullmatch(residue)
+                )
+                if match is None:
+                    return clause
+                customers.update(
+                    value[1:-1].strip() for value in match.groupdict().values() if value
+                )
+                if len(customers) > 1:
+                    return clause
+                continue
             if self._is_query_qualifier_clause(
                 clause,
                 include_previous_comparison=include_previous_comparison,
@@ -975,31 +1029,14 @@ class CapabilityRegistry:
                 continue
             if re.search(r"流量摘要|traffic\s+summary", clause):
                 continue
-            catalog_clause = self._without_resolved_period_context(
-                clause,
-                policy=policy,
-                today=today,
-                include_previous_comparison=include_previous_comparison,
-            )
-            if copurchase_requested and self._copurchase_output_pattern.fullmatch(
-                catalog_clause.strip()
-            ):
-                continue
-            if self._copurchase_metric_ids(catalog_clause):
-                # Allow customer and period context before the metric, but do not
-                # treat an additional suffix as covered simply because a metric matched.
-                suffixes = (
-                    catalog_clause[match.end():].strip(" \"'「」『』（）()！？?!")
-                    for pattern in self._copurchase_metric_patterns.values()
-                    for match in pattern.finditer(catalog_clause)
+            catalog_clause = strip_non_period_filter_values(
+                self._without_resolved_period_context(
+                    clause,
+                    policy=policy,
+                    today=today,
+                    include_previous_comparison=include_previous_comparison,
                 )
-                if any(
-                    suffix in {"", "嗎", "呢", "是多少", "有多少", "有哪些", "是什麼"}
-                    or self._copurchase_customer_suffix.fullmatch(suffix)
-                    for suffix in suffixes
-                ):
-                    continue
-                return clause
+            )
             candidates = self.catalog.search(catalog_clause, limit=10)["metrics"]
             if not candidates or not self._has_complete_catalog_match(
                 catalog_clause, candidates
@@ -1014,8 +1051,9 @@ class CapabilityRegistry:
         policy: QueryPolicy,
         today: date | None,
         include_previous_comparison: bool = False,
+        period_replacement: str = "",
     ) -> str:
-        """Remove parser-owned periods before checking metric completeness."""
+        """Replace parser-owned periods before checking metric completeness."""
 
         normalized = " ".join(self._normalize(clause).split())
         period_intent = resolve_period_intent(
@@ -1032,8 +1070,8 @@ class CapabilityRegistry:
                 reverse=True,
             ):
                 start, end = match.span
-                result = f"{result[:start]} {result[end:]}"
-        return strip_non_period_filter_values(result)
+                result = f"{result[:start]} {period_replacement} {result[end:]}"
+        return result
 
     def _split_mixed_clauses(self, request: str) -> list[str]:
         """Split mixed requests without breaking parser/catalog connectors."""
@@ -1048,6 +1086,20 @@ class CapabilityRegistry:
                 request,
             )
         )
+        if self._copurchase_metric_ids(request):
+            quote_spans = [
+                match.span()
+                for match in self._copurchase_quoted_name.finditer(request)
+            ]
+            protected_spans = {
+                span for span in protected_spans
+                if not any(start <= span[0] < end for start, end in quote_spans)
+            }
+            protected_spans.update(
+                (start, end)
+                for start, end in quote_spans
+                if not self._is_quoted_copurchase_metric(request[start:end])
+            )
         for index, (start, end) in enumerate(reversed(sorted(protected_spans))):
             marker = f"\ue000{index}\ue001"
             original_separator = request[start:end]

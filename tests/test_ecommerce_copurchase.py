@@ -164,15 +164,65 @@ class EcommerceCopurchaseTests(unittest.TestCase):
         for request in (
             "近 30 天多商品訂單率和共購組合",
             "近 30 天多商品訂單率以及共購組合",
-            "熊棉近 30 天的共購組合有哪些？",
-            "熊棉近 30 天的多商品訂單率是多少？",
-            "What were the co-purchase item pairs for Bear Cotton in the last 30 days?",
-            "What was the multi-item order rate for Bear Cotton in the last 30 days?",
-            "不要查加購率，近 30 天只看熊棉共購組合",
-            "查熊棉在 2026-11-23 的多商品訂單率與共購商品組合。"
+            "近 30 天共購組合，客戶：「熊棉」",
+            "「熊棉」的共購組合和「熊棉」的多商品訂單率",
+            "請查「熊棉」在 2026-08-27 到 2026-11-24 之間的共購組合",
+            "請查「熊棉」的共購組合，日期：2026-11-23",
+            "近 30 天「熊棉」共購組合，並列出每組同單次數",
+            'Show co-purchase item pairs for customer "Barn and Mill" in the last 30 days',
+            "「熊棉」近 30 天的共購組合有哪些？",
+            "「熊棉」近 30 天的多商品訂單率是多少？",
+            'What were the co-purchase item pairs for customer "Bear Cotton" in the last 30 days?',
+            'What was the multi-item order rate for customer "Bear Cotton" in the last 30 days?',
+            "不要查加購率，近 30 天只看「熊棉」共購組合",
+            "查「熊棉」在 2026-11-23 的多商品訂單率與共購商品組合。"
             "請列出可分析訂單數、多商品訂單數，以及每組商品的同單次數。",
         ):
             with self.subTest(request=request):
                 result = capability_registry.resolve(request, today=today)
                 self.assertEqual(result["resolution"], "supported")
                 self.assertEqual(result["next_action"]["tool"], "search_ga4_metrics")
+
+    def test_copurchase_requires_a_supported_shape_for_every_clause(self):
+        today = date(2026, 11, 24)
+        for metric in ("共購組合", "多商品訂單率"):
+            for qualifier in (
+                "按商品類別", "依折扣碼分組", "排除退貨後", "限會員訂單",
+                "只計滿千的訂單", "分別統計每種付款方式", "來源等於 Direct",
+            ):
+                for request in (
+                    f"近 30 天{qualifier}的{metric}",
+                    f"查「熊棉」近 30 天的{metric}，{qualifier}",
+                    f"近 30 天{qualifier}查「熊棉」的{metric}",
+                ):
+                    with self.subTest(request=request):
+                        result = capability_registry.resolve(request, today=today)
+                        self.assertEqual(result["reason_code"], "unresolved_mixed_request")
+                        self.assertEqual(result["next_action"]["type"], "ask_user")
+        for request in (
+            "co-purchase item pairs for paid orders",
+            "exclude returned orders before calculating the multi-item order rate",
+            "co-purchase item pairs, by category",
+            'show co-purchase item pairs for "Bear Cotton" excluding returned orders',
+            "熊棉近 30 天的共購組合",
+            "查「店家」的共購組合和「門市庫存」",
+            'Show co-purchase item pairs and "inventory"',
+            '查「店家」的共購組合，for "paid orders"',
+            "「客戶乙」的共購組合和「客戶甲」的多商品訂單率",
+            "查「客戶乙」的共購組合，客戶：「客戶甲」",
+        ):
+            with self.subTest(request=request):
+                result = capability_registry.resolve(request, today=today)
+                self.assertEqual(result["reason_code"], "unresolved_mixed_request")
+                self.assertEqual(result["next_action"]["type"], "ask_user")
+
+    def test_copurchase_metric_discovery_ignores_quoted_customer_text(self):
+        result = capability_registry.resolve(
+            "查「共購家居」2026-11-23 的多商品訂單率",
+            today=date(2026, 11, 24),
+        )
+        self.assertEqual(result["resolution"], "supported")
+        self.assertEqual(
+            [metric["metric_id"] for metric in result["metric_candidates"]],
+            ["multi_item_order_rate"],
+        )
