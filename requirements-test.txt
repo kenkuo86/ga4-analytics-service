@@ -1,0 +1,3 @@
+# Local execution of generated BigQuery SQL. These packages are test-only.
+duckdb==1.4.4
+sqlglot==28.10.1

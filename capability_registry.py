@@ -24,6 +24,7 @@ from semantic_catalog import SemanticCatalog, semantic_catalog
 
 
 CAPABILITY_REGISTRY_VERSION = "1.2.1"
+_COPURCHASE_PERIOD_MARKER = "\ue002"
 
 
 def _active_query_policy(policy: Any = None) -> Any:
@@ -79,8 +80,13 @@ and the semantic catalog; it never queries the tenant registry or BigQuery.
 Google Ads or Meta/Facebook Ads performance, SEO keyword ranking, external CRM
 or lead-list data, arbitrary SQL, weather, and write operations are unsupported.
 GA4 generate_lead and lead-conversion events remain valid catalog metrics. A
-fuzzy catalog hit alone never proves support: GA4 traffic summary or an explicit
-GA4 metric request is required. Follow the returned resolution and next_action;
+fuzzy catalog hit alone never proves support. Published ecommerce co-purchase
+metrics cover multi-item orders and item pairs. In a co-purchase preflight,
+put the single known customer name in quotes (use an explicit customer label
+for a separate clause or a name following the metric) and keep every requested filter,
+grouping and other analysis in the request. Search by the returned metric
+IDs when resolving these requests. Actual checkout add-ons require separate
+evidence. Follow the returned resolution and next_action;
 do not replace an unsupported result with general knowledge or inferred customer
 data.
 """.strip(),
@@ -173,8 +179,8 @@ means follow next_action. For example, Google Ads or Meta/Facebook Ads
 performance, SEO keyword ranking, external CRM or lead-list records, arbitrary
 SQL, weather, and data modification are unsupported. Published GA4
 generate_lead and lead-conversion event metrics are supported. GA4 traffic
-summary and explicit GA4 metric requests with published semantic catalog
-candidates are supported. A request such as "traffic" or "analyze SEO
+summary, explicit GA4 metric requests with published catalog candidates, and
+recognized ecommerce co-purchase requests are supported. A request such as "traffic" or "analyze SEO
 performance" needs clarification; a fuzzy catalog hit by itself must never be
 treated as proof that a request is supported. Resolve every affirmative part of
 a mixed request before accepting a catalog hit. Honor explicit exclusions such
@@ -188,7 +194,10 @@ customer list with a registry spreadsheet link.
 For analytics beyond traffic_summary, first use search_ga4_metrics to find the
 published metric IDs in the versioned semantic catalog, then call query_ga4
 with only those IDs. Catalog metrics may include source, medium, campaign,
-content, conversion, and ecommerce analyses. Never invent a metric ID or SQL.
+content, conversion, and ecommerce analyses. For ecommerce, describe
+multi_item_order_rate as the share of analyzable orders with distinct items
+and item_pair_order_count as items purchased together. Do not report them as
+actual add-on rates or rankings. Never invent a metric ID or SQL.
 query_ga4 resolves ecommerce versus non-ecommerce from the tenant registry ec
 field; never ask the user to identify the site type. Never ask the user for a
 project ID or dataset ID to work around a missing capability.
@@ -242,7 +251,7 @@ SUPPORTED_CAPABILITIES = (
     {
         "capability_id": "ga4_semantic_metrics",
         "label": "已發布的 GA4 metrics",
-        "description": "搜尋並查詢 semantic catalog 中已發布的唯讀 GA4 metrics；需要時可提供 query provenance。",
+        "description": "搜尋並查詢 semantic catalog 中已發布的唯讀 GA4 metrics，包含電商多商品訂單率與共購商品組合；需要時可提供 query provenance。",
         "data_source": "ga4",
         "tools": ("search_ga4_metrics", "query_ga4"),
     },
@@ -251,6 +260,7 @@ SUPPORTED_CAPABILITIES = (
 
 CONSENT_LIMITATIONS = (
     "GA4 semantic catalog 中已發布的唯讀 metrics。",
+    "電商共購指標描述同單商品。實際加購分析需要能辨識加購身分的資料。",
     "traffic_summary 只接受一個使用者指定的 current period；前期由 report contract 隱含產生。",
     "客戶、profile、project 與 dataset 只能由 tenant registry 解析。",
     "日期、單一 job、request 合計、timeout 與每日 BigQuery quota 均有服務端限制。",
@@ -434,6 +444,62 @@ class CapabilityRegistry:
             ),
         )
 
+        self._copurchase_metric_patterns = {
+            "multi_item_order_rate": re.compile(
+                r"多(?:商品|品)訂單(?:率|數|比例)?|multi[ -]item orders?(?: (?:rate|count))?"
+            ),
+            "item_pair_order_count": re.compile(
+                r"共購(?:商品)?(?:組合)?(?:排行)?|同單商品組合(?:排行)?|"
+                r"co[ -]?purchas(?:e|es|ing)(?: (?:item pairs|ranking))?|items purchased together"
+            ),
+        }
+        copurchase_terms = "|".join(
+            pattern.pattern for pattern in self._copurchase_metric_patterns.values()
+        )
+        self._copurchase_after_pattern = re.compile(
+            rf"""({copurchase_terms})([」』"']?)\s*[和跟及]"""
+        )
+        self._copurchase_before_pattern = re.compile(
+            rf"""(?<!以)[和跟及]\s*(?=[「『"']?(?:{copurchase_terms}))"""
+        )
+        self._copurchase_output_pattern = re.compile(
+            r"(?:請\s*)?(?:(?:並)?(?:列出|顯示|附上|提供)\s*)?"
+            r"(?:可分析訂單數|多商品訂單數|(?:每組(?:商品的)?)?同單次數)"
+        )
+        quoted_name = r"""(?:「[^」]+」|『[^』]+』|"[^"]+"|“[^”]+”)"""
+        self._copurchase_quoted_name = re.compile(quoted_name)
+        customer_label = r"(?:客戶|店家|租戶|customer|client|tenant)\s*[:：]?"
+        leading_words = (
+            rf"(?:(?:請|幫我|我想|我要|給我|只|用|查詢|查看|查|看|分析|列出|"
+            rf"{ga4_source}|(?:show|query|check|find|please|what|were|was|are|is|the)\b)\s*)*"
+        )
+        period = (
+            r"(?:(?:日期\s*[:：]|在|於|in(?:\s+the)?\b|during\b|from\b|on\b)\s*)?"
+            rf"{_COPURCHASE_PERIOD_MARKER}(?:\s*之間)?"
+        )
+        context_words = rf"(?:(?:的|{period})\s*)*"
+        self._copurchase_clause_pattern = re.compile(
+            rf"""{leading_words}{context_words}{leading_words}"""
+            rf"""(?:(?:{customer_label}\s*)?(?P<prefix_customer>{quoted_name})\s*"""
+            rf"""{context_words})?"""
+            rf"""(?:[「『"'“]?(?:{copurchase_terms})[」』"'”]?)"""
+            rf"""(?:\s*(?:for\s+)?{customer_label}\s*(?P<suffix_customer>{quoted_name}))?"""
+            rf"""\s*{context_words}(?:嗎|呢|是多少|有多少|有哪些|是什麼)?"""
+        )
+        self._copurchase_context_clause_pattern = re.compile(
+            rf"(?:(?:for\s+)?{customer_label}\s*(?P<customer>{quoted_name})\s*)?"
+            rf"{context_words}"
+        )
+        addon_terms = (
+            r"加購(?:率|比例|品|商品|分析)|add[ -]on (?:rate|products?|items?|analysis)"
+        )
+        self._actual_addon_pattern = re.compile(addon_terms)
+        self._excluded_addon_pattern = re.compile(
+            r"^\s*(?:請\s*)?"
+            r"(?:不要|不用|不需要|無需|別|排除|do\s+not|don['’]?t)"
+            r"\s*(?:(?:查|看|分析|計算)|(?:query|show|include|calculate))?\s*"
+            rf"(?:{addon_terms})\s*$"
+        )
         self._explicit_ga4_pattern = re.compile(r"ga\s*4|google\s*analytics")
         ga4_lead_metric = (
             r"(?:generate[_\s-]?leads?|lead\s+(?:conversions?|events?)|"
@@ -683,9 +749,13 @@ class CapabilityRegistry:
             include_previous_comparison=is_traffic_request,
         )
         period_result = period_intent.as_dict()
+        copurchase_metric_ids = self._copurchase_metric_ids(normalized_request)
+        addon_requested = bool(self._actual_addon_pattern.search(normalized_request))
         has_ga4_data_request = bool(
             self._explicit_ga4_pattern.search(normalized_request)
             or is_traffic_request
+            or copurchase_metric_ids
+            or addon_requested
         )
         if has_ga4_data_request and period_intent.outcome in {
             "needs_clarification",
@@ -728,6 +798,32 @@ class CapabilityRegistry:
                 period=period_result,
             )
 
+        if addon_requested:
+            return self._resolution(
+                request=request,
+                resolution="needs_clarification",
+                reason_code="addon_role_unavailable",
+                message="實際加購需要能辨認加購身分的訂單明細，目前已發布的是共購指標。",
+                next_action={
+                    "type": "ask_user",
+                    "question": "可以改看多商品訂單率和共購商品組合嗎？",
+                },
+                period=period_result,
+            )
+
+        if is_traffic_request and copurchase_metric_ids:
+            return self._resolution(
+                request=request,
+                resolution="needs_clarification",
+                reason_code="unresolved_mixed_request",
+                message="目前流量摘要與共購指標使用不同工具。",
+                next_action={
+                    "type": "ask_user",
+                    "question": "請問要先查流量摘要，還是共購指標？",
+                },
+                period=period_result,
+            )
+
         if is_traffic_request:
             period_capability_error = self._period_capability_error(
                 "ga4_traffic_summary",
@@ -764,7 +860,12 @@ class CapabilityRegistry:
                 message="部分請求無法由本機 GA4 capability metadata 確認支援。",
                 next_action={
                     "type": "ask_user",
-                    "question": f"請確認是否只查 GA4；無法確認的部分：{unresolved_clause}",
+                    "question": (
+                        "共購可依客戶與日期查詢。請將客戶名稱加上引號，"
+                        f"並確認是否只查共購指標。無法確認的部分：{unresolved_clause}"
+                        if copurchase_metric_ids
+                        else f"請確認是否只查 GA4；無法確認的部分：{unresolved_clause}"
+                    ),
                 },
                 period=period_result,
             )
@@ -779,8 +880,8 @@ class CapabilityRegistry:
                 period=period_result,
             )
 
-        if self._explicit_ga4_pattern.search(normalized_request):
-            catalog_query = normalized_request
+        if self._explicit_ga4_pattern.search(normalized_request) or copurchase_metric_ids:
+            catalog_query = " ".join([normalized_request, *copurchase_metric_ids])
             if is_ga4_lead_metric:
                 catalog_query = f"{catalog_query} generate_lead"
             if is_ga4_ads_attribution:
@@ -794,12 +895,20 @@ class CapabilityRegistry:
             search_result = self.catalog.search(catalog_query, limit=10)
         else:
             search_result = {"metrics": []}
+        published_ids = {metric["metric_id"] for metric in search_result["metrics"]}
+        copurchase_supported = bool(copurchase_metric_ids) and set(
+            copurchase_metric_ids
+        ).issubset(published_ids)
         if search_result["metrics"] and (
-            is_ga4_lead_metric
+            copurchase_supported
+            or is_ga4_lead_metric
             or is_ga4_ads_attribution
             or is_ga4_crm_attribution
             or is_ga4_site_search
-            or self._has_catalog_match(normalized_request, search_result["metrics"])
+            or (
+                not copurchase_metric_ids
+                and self._has_catalog_match(normalized_request, search_result["metrics"])
+            )
         ):
             return self._resolution(
                 request=request,
@@ -824,12 +933,14 @@ class CapabilityRegistry:
         )
 
     def _affirmative_request(self, request: str) -> str:
-        """Remove only explicitly negated external-source spans."""
+        """Remove explicitly negated sources and standalone add-on exclusions."""
 
         clauses = self._capturing_clause_separator_pattern.split(request)
         without_exclusions = [
             (
-                self._negated_external_pattern.sub(" ", clause, count=1)
+                self._excluded_addon_pattern.sub(
+                    " ", self._negated_external_pattern.sub(" ", clause, count=1)
+                )
                 if not self._clause_separator_pattern.fullmatch(clause)
                 else clause
             )
@@ -843,6 +954,25 @@ class CapabilityRegistry:
             result = result[: trailing_separator.start()]
         return result.strip(" ，,。；;")
 
+    def _is_quoted_copurchase_metric(self, quoted: str) -> bool:
+        return any(
+            pattern.fullmatch(quoted[1:-1].strip())
+            for pattern in self._copurchase_metric_patterns.values()
+        )
+
+    def _copurchase_metric_ids(self, request: str) -> list[str]:
+        metric_text = self._copurchase_quoted_name.sub(
+            lambda match: (
+                match.group() if self._is_quoted_copurchase_metric(match.group()) else " "
+            ),
+            request,
+        )
+        return [
+            metric_id
+            for metric_id, pattern in self._copurchase_metric_patterns.items()
+            if pattern.search(metric_text)
+        ]
+
     def _unresolved_mixed_clause(
         self,
         request: str,
@@ -853,8 +983,10 @@ class CapabilityRegistry:
     ) -> str | None:
         """Return the first affirmative mixed clause not covered by GA4 metadata."""
 
+        copurchase_requested = bool(self._copurchase_metric_ids(request))
         if not (
             self._explicit_ga4_pattern.search(request)
+            or copurchase_requested
             or re.search(r"流量摘要|traffic\s+summary", request)
         ):
             return None
@@ -863,10 +995,33 @@ class CapabilityRegistry:
             for clause in self._split_mixed_clauses(request)
             if clause.strip()
         ]
-        if len(clauses) < 2:
+        if len(clauses) < 2 and not copurchase_requested:
             return None
 
+        customers: set[str] = set()
         for clause in clauses:
+            if copurchase_requested:
+                residue = self._without_resolved_period_context(
+                    clause,
+                    policy=policy,
+                    today=today,
+                    include_previous_comparison=include_previous_comparison,
+                    period_replacement=_COPURCHASE_PERIOD_MARKER,
+                ).strip(" \t！？?!")
+                if self._copurchase_output_pattern.fullmatch(residue):
+                    continue
+                match = (
+                    self._copurchase_clause_pattern.fullmatch(residue)
+                    or self._copurchase_context_clause_pattern.fullmatch(residue)
+                )
+                if match is None:
+                    return clause
+                customers.update(
+                    value[1:-1].strip() for value in match.groupdict().values() if value
+                )
+                if len(customers) > 1:
+                    return clause
+                continue
             if self._is_query_qualifier_clause(
                 clause,
                 include_previous_comparison=include_previous_comparison,
@@ -874,11 +1029,13 @@ class CapabilityRegistry:
                 continue
             if re.search(r"流量摘要|traffic\s+summary", clause):
                 continue
-            catalog_clause = self._without_resolved_period_context(
-                clause,
-                policy=policy,
-                today=today,
-                include_previous_comparison=include_previous_comparison,
+            catalog_clause = strip_non_period_filter_values(
+                self._without_resolved_period_context(
+                    clause,
+                    policy=policy,
+                    today=today,
+                    include_previous_comparison=include_previous_comparison,
+                )
             )
             candidates = self.catalog.search(catalog_clause, limit=10)["metrics"]
             if not candidates or not self._has_complete_catalog_match(
@@ -894,8 +1051,9 @@ class CapabilityRegistry:
         policy: QueryPolicy,
         today: date | None,
         include_previous_comparison: bool = False,
+        period_replacement: str = "",
     ) -> str:
-        """Remove parser-owned periods before checking metric completeness."""
+        """Replace parser-owned periods before checking metric completeness."""
 
         normalized = " ".join(self._normalize(clause).split())
         period_intent = resolve_period_intent(
@@ -912,8 +1070,8 @@ class CapabilityRegistry:
                 reverse=True,
             ):
                 start, end = match.span
-                result = f"{result[:start]} {result[end:]}"
-        return strip_non_period_filter_values(result)
+                result = f"{result[:start]} {period_replacement} {result[end:]}"
+        return result
 
     def _split_mixed_clauses(self, request: str) -> list[str]:
         """Split mixed requests without breaking parser/catalog connectors."""
@@ -928,12 +1086,30 @@ class CapabilityRegistry:
                 request,
             )
         )
+        if self._copurchase_metric_ids(request):
+            quote_spans = [
+                match.span()
+                for match in self._copurchase_quoted_name.finditer(request)
+            ]
+            protected_spans = {
+                span for span in protected_spans
+                if not any(start <= span[0] < end for start, end in quote_spans)
+            }
+            protected_spans.update(
+                (start, end)
+                for start, end in quote_spans
+                if not self._is_quoted_copurchase_metric(request[start:end])
+            )
         for index, (start, end) in enumerate(reversed(sorted(protected_spans))):
             marker = f"\ue000{index}\ue001"
             original_separator = request[start:end]
             masked_request = masked_request[:start] + marker + masked_request[end:]
             replacements.append((marker, original_separator))
 
+        if self._copurchase_metric_ids(masked_request):
+            masked_request = self._copurchase_after_pattern.sub(r"\1\2，", masked_request)
+            masked_request = self._copurchase_before_pattern.sub("，", masked_request)
+            masked_request = masked_request.replace("、", "，")
         clauses = self._clause_separator_pattern.split(masked_request)
         restored_clauses: list[str] = []
         for clause in clauses:

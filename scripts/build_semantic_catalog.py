@@ -27,6 +27,10 @@ EXPECTED_HEADERS = [
     "sql_generation_note",
 ]
 
+ECOMMERCE_SUPPLEMENT = (
+    Path(__file__).resolve().parents[1] / "semantic" / "ecommerce-copurchase.csv"
+)
+
 PROFILE_NAMES = {
     "非電商": "non_ecommerce",
     "電商": "ecommerce",
@@ -369,6 +373,7 @@ def build_catalog(
     non_ecommerce_path: Path,
     ecommerce_path: Path,
     catalog_version: str,
+    ecommerce_supplement: Path | None = None,
 ) -> dict[str, Any]:
     source_paths = {
         "non_ecommerce": non_ecommerce_path,
@@ -378,6 +383,10 @@ def build_catalog(
         "non_ecommerce": _load_rows(non_ecommerce_path, "非電商"),
         "ecommerce": _load_rows(ecommerce_path, "電商"),
     }
+
+    if ecommerce_supplement is not None:
+        profile_rows["ecommerce"].extend(_load_rows(ecommerce_supplement, "電商"))
+        source_paths["ecommerce_supplement"] = ecommerce_supplement
 
     profiles: dict[str, Any] = {}
     for profile, raw_rows in profile_rows.items():
@@ -428,6 +437,7 @@ def main() -> None:
         non_ecommerce_path=args.non_ecommerce,
         ecommerce_path=args.ecommerce,
         catalog_version=args.catalog_version,
+        ecommerce_supplement=ECOMMERCE_SUPPLEMENT,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

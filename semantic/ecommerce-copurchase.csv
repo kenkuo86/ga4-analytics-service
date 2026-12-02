@@ -1,0 +1,109 @@
+報表類型,頁面名稱,圖表名稱,指標名稱,metric_id,main_metric,類別,資料表,type_params,filter,group by,order by,sql_code,sql_generation_note
+電商,共購分析,多商品訂單率,多商品訂單率,multi_item_order_rate,multi_item_order_rate,derived,mar_ga_events,"expr: multi_item_order_count / eligible_order_count
+input_metrics: [multi_item_order_count, eligible_order_count]",event_name = 'purchase',,,"WITH purchase_events AS (
+  SELECT
+    NULLIF(TRIM(transaction_id), '') AS order_id,
+    items
+  FROM `ga4_bq_id.ga4_mar.mar_ga_events`
+  WHERE event_name = 'purchase'
+    AND event_date BETWEEN DATE 'start_date' AND DATE 'end_date'
+),
+snapshots AS (
+  SELECT
+    order_id,
+    ARRAY(
+      SELECT DISTINCT COALESCE(NULLIF(TRIM(item.item_id), ''), '(not set)') AS sku
+      FROM UNNEST(items) AS item
+      ORDER BY sku
+    ) AS skus
+  FROM purchase_events
+  WHERE order_id IS NOT NULL AND LOWER(order_id) != '(not set)'
+),
+orders AS (
+  SELECT
+    order_id,
+    ANY_VALUE(skus) AS skus,
+    COUNT(DISTINCT TO_JSON_STRING(skus)) = 1
+      AND LOGICAL_AND(
+        ARRAY_LENGTH(skus) > 0 AND NOT EXISTS (
+          SELECT 1 FROM UNNEST(skus) AS sku WHERE LOWER(sku) = '(not set)'
+        )
+      ) AS is_eligible
+  FROM snapshots
+  GROUP BY order_id
+)
+SELECT
+  COUNT(*) AS identified_order_count,
+  (SELECT COUNT(*) FROM purchase_events WHERE order_id IS NULL
+     OR LOWER(order_id) = '(not set)') AS events_missing_order_id,
+  COUNT(IF(is_eligible, 1, NULL)) AS eligible_order_count,
+  COUNT(IF(is_eligible AND ARRAY_LENGTH(skus) >= 2, 1, NULL)) AS multi_item_order_count,
+  SAFE_DIVIDE(
+    COUNT(IF(is_eligible AND ARRAY_LENGTH(skus) >= 2, 1, NULL)),
+    COUNT(IF(is_eligible, 1, NULL))
+  ) AS multi_item_order_rate
+FROM orders",依去重後訂單的不同商品 ID 計算，分母為可分析訂單。比例為 0–1，無可分析訂單時為 NULL。
+電商,共購 共購組合,共購商品組合排行,共購商品組合排行,item_pair_order_count,item_pair_order_count,simple,mar_ga_events,"agg: count
+expr: order_id
+agg_time_dimension: event_date",event_name = 'purchase',,,"WITH purchase_events AS (
+  SELECT
+    NULLIF(TRIM(transaction_id), '') AS order_id,
+    items
+  FROM `ga4_bq_id.ga4_mar.mar_ga_events`
+  WHERE event_name = 'purchase'
+    AND event_date BETWEEN DATE 'start_date' AND DATE 'end_date'
+),
+snapshots AS (
+  SELECT
+    order_id,
+    ARRAY(
+      SELECT DISTINCT COALESCE(NULLIF(TRIM(item.item_id), ''), '(not set)') AS sku
+      FROM UNNEST(items) AS item
+      ORDER BY sku
+    ) AS skus
+  FROM purchase_events
+  WHERE order_id IS NOT NULL AND LOWER(order_id) != '(not set)'
+),
+orders AS (
+  SELECT
+    order_id,
+    ANY_VALUE(skus) AS skus,
+    COUNT(DISTINCT TO_JSON_STRING(skus)) = 1
+      AND LOGICAL_AND(
+        ARRAY_LENGTH(skus) > 0 AND NOT EXISTS (
+          SELECT 1 FROM UNNEST(skus) AS sku WHERE LOWER(sku) = '(not set)'
+        )
+      ) AS is_eligible
+  FROM snapshots
+  GROUP BY order_id
+),
+item_names AS (
+  SELECT TRIM(item.item_id) AS sku,
+    MIN(NULLIF(TRIM(item.item_name), '')) AS item_name
+  FROM purchase_events
+  JOIN orders USING (order_id)
+  CROSS JOIN UNNEST(items) AS item
+  WHERE is_eligible AND LOWER(TRIM(item.item_name)) != '(not set)'
+  GROUP BY sku
+),
+pair_counts AS (
+  SELECT item_a_id, item_b_id, COUNT(*) AS order_count
+  FROM orders
+  CROSS JOIN UNNEST(skus) AS item_a_id
+  CROSS JOIN UNNEST(skus) AS item_b_id
+  WHERE is_eligible AND item_a_id < item_b_id
+  GROUP BY item_a_id, item_b_id
+)
+SELECT ARRAY(
+  SELECT AS STRUCT
+    item_a_id,
+    a.item_name AS item_a_name,
+    item_b_id,
+    b.item_name AS item_b_name,
+    order_count
+  FROM pair_counts
+  LEFT JOIN item_names AS a ON item_a_id = a.sku
+  LEFT JOIN item_names AS b ON item_b_id = b.sku
+  ORDER BY order_count DESC, item_a_id, item_b_id
+  LIMIT 20
+) AS item_pairs",每組商品在同一筆訂單只計一次。回傳含前 20 名的 item_pairs 陣列，依訂單數及商品 ID 排序。
