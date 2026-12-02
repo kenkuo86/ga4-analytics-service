@@ -138,3 +138,41 @@ class EcommerceCopurchaseTests(unittest.TestCase):
         self.assertEqual(
             semantic_catalog.search("共購組合", profile="non_ecommerce")["metrics"], []
         )
+
+    def test_mixed_copurchase_requests_keep_unresolved_intents(self):
+        today = date(2026, 11, 24)
+        for request in (
+            "近 30 天熊棉共購組合跟門市庫存",
+            "共購組合、門市庫存",
+            "共購組合和供應商進貨成本",
+            "門市庫存和共購組合",
+            "查「共購組合」跟門市庫存",
+            "看熊棉共購組合搭配門市庫存",
+            "共購組合與 GA4 流量摘要",
+            "使用門市庫存估算共購組合",
+            "根據供應商進貨成本列出近 30 天的共購排行",
+            "給我熊棉近 30 天按裝置分類的共購組合",
+            "Show co-purchase item pairs by device for Bear Cotton",
+        ):
+            with self.subTest(request=request):
+                result = capability_registry.resolve(request, today=today)
+                self.assertEqual(result["reason_code"], "unresolved_mixed_request")
+                self.assertEqual(result["next_action"]["type"], "ask_user")
+
+    def test_explicit_copurchase_requests_and_addon_exclusion(self):
+        today = date(2026, 11, 24)
+        for request in (
+            "近 30 天多商品訂單率和共購組合",
+            "近 30 天多商品訂單率以及共購組合",
+            "熊棉近 30 天的共購組合有哪些？",
+            "熊棉近 30 天的多商品訂單率是多少？",
+            "What were the co-purchase item pairs for Bear Cotton in the last 30 days?",
+            "What was the multi-item order rate for Bear Cotton in the last 30 days?",
+            "不要查加購率，近 30 天只看熊棉共購組合",
+            "查熊棉在 2026-11-23 的多商品訂單率與共購商品組合。"
+            "請列出可分析訂單數、多商品訂單數，以及每組商品的同單次數。",
+        ):
+            with self.subTest(request=request):
+                result = capability_registry.resolve(request, today=today)
+                self.assertEqual(result["resolution"], "supported")
+                self.assertEqual(result["next_action"]["tool"], "search_ga4_metrics")

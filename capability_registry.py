@@ -442,14 +442,47 @@ class CapabilityRegistry:
 
         self._copurchase_metric_patterns = {
             "multi_item_order_rate": re.compile(
-                r"多商品訂單|多品訂單|multi[ -]item orders?"
+                r"多(?:商品|品)訂單(?:率|數|比例)?|multi[ -]item orders?(?: (?:rate|count))?"
             ),
             "item_pair_order_count": re.compile(
-                r"共購|同單商品組合|co[ -]?purchas(?:e|es|ing)|items purchased together"
+                r"共購(?:商品)?(?:組合)?(?:排行)?|同單商品組合(?:排行)?|"
+                r"co[ -]?purchas(?:e|es|ing)(?: (?:item pairs|ranking))?|items purchased together"
             ),
         }
-        self._actual_addon_pattern = re.compile(
+        copurchase_terms = "|".join(
+            pattern.pattern for pattern in self._copurchase_metric_patterns.values()
+        )
+        self._copurchase_after_pattern = re.compile(
+            rf"""({copurchase_terms})([」』"']?)\s*[和跟及]"""
+        )
+        self._copurchase_before_pattern = re.compile(
+            rf"""(?<!以)[和跟及]\s*(?=[「『"']?(?:{copurchase_terms}))"""
+        )
+        self._copurchase_output_pattern = re.compile(
+            r"(?:請\s*)?(?:(?:列出|顯示|附上|提供)\s*)?"
+            r"(?:可分析訂單數|多商品訂單數|(?:每組商品的)?同單次數)"
+        )
+        self._copurchase_unavailable_context = re.compile(
+            r"庫存|進貨成本|採購成本|"
+            r"(?:按|依|按照)\s*(?:裝置|渠道|流量來源|活動|地區|國家|月份|日期)|"
+            r"(?:按|依|按照)[^，。]{1,24}(?:分組|分類|拆分)|"
+            r"(?:根據|依據|使用|採用|用)(?!\s*(?:ga\s*4|google\s*analytics))"
+            r"[^，。]{1,40}(?:推估|估算|推算)|"
+            r"\b(?:inventory|supplier costs?|group(?:ed)? by|breakdown by|"
+            r"by (?:device|country|campaign|source|medium|date|month))\b"
+        )
+        self._copurchase_customer_suffix = re.compile(
+            r"for\s+[\w &.'’()「」-]+(?:\s+in(?:\s+the)?)?"
+        )
+        addon_terms = (
             r"加購(?:率|比例|品|商品|分析)|add[ -]on (?:rate|products?|items?|analysis)"
+        )
+        self._actual_addon_pattern = re.compile(addon_terms)
+        self._excluded_addon_pattern = re.compile(
+            r"^\s*(?:請\s*)?"
+            r"(?:不要|不用|不需要|無需|別|排除|do\s+not|don['’]?t)"
+            r"\s*(?:(?:查|看|分析|計算)|(?:query|show|include|calculate))?\s*"
+            rf"(?:{addon_terms})\s*$"
         )
         self._explicit_ga4_pattern = re.compile(r"ga\s*4|google\s*analytics")
         ga4_lead_metric = (
@@ -762,6 +795,19 @@ class CapabilityRegistry:
                 period=period_result,
             )
 
+        if is_traffic_request and copurchase_metric_ids:
+            return self._resolution(
+                request=request,
+                resolution="needs_clarification",
+                reason_code="unresolved_mixed_request",
+                message="目前流量摘要與共購指標使用不同工具。",
+                next_action={
+                    "type": "ask_user",
+                    "question": "請問要先查流量摘要，還是共購指標？",
+                },
+                period=period_result,
+            )
+
         if is_traffic_request:
             period_capability_error = self._period_capability_error(
                 "ga4_traffic_summary",
@@ -866,12 +912,14 @@ class CapabilityRegistry:
         )
 
     def _affirmative_request(self, request: str) -> str:
-        """Remove only explicitly negated external-source spans."""
+        """Remove explicitly negated sources and standalone add-on exclusions."""
 
         clauses = self._capturing_clause_separator_pattern.split(request)
         without_exclusions = [
             (
-                self._negated_external_pattern.sub(" ", clause, count=1)
+                self._excluded_addon_pattern.sub(
+                    " ", self._negated_external_pattern.sub(" ", clause, count=1)
+                )
                 if not self._clause_separator_pattern.fullmatch(clause)
                 else clause
             )
@@ -902,9 +950,10 @@ class CapabilityRegistry:
     ) -> str | None:
         """Return the first affirmative mixed clause not covered by GA4 metadata."""
 
+        copurchase_requested = bool(self._copurchase_metric_ids(request))
         if not (
             self._explicit_ga4_pattern.search(request)
-            or self._copurchase_metric_ids(request)
+            or copurchase_requested
             or re.search(r"流量摘要|traffic\s+summary", request)
         ):
             return None
@@ -913,10 +962,12 @@ class CapabilityRegistry:
             for clause in self._split_mixed_clauses(request)
             if clause.strip()
         ]
-        if len(clauses) < 2:
+        if len(clauses) < 2 and not copurchase_requested:
             return None
 
         for clause in clauses:
+            if copurchase_requested and self._copurchase_unavailable_context.search(clause):
+                return clause
             if self._is_query_qualifier_clause(
                 clause,
                 include_previous_comparison=include_previous_comparison,
@@ -930,8 +981,25 @@ class CapabilityRegistry:
                 today=today,
                 include_previous_comparison=include_previous_comparison,
             )
-            if self._copurchase_metric_ids(catalog_clause):
+            if copurchase_requested and self._copurchase_output_pattern.fullmatch(
+                catalog_clause.strip()
+            ):
                 continue
+            if self._copurchase_metric_ids(catalog_clause):
+                # Allow customer and period context before the metric, but do not
+                # treat an additional suffix as covered simply because a metric matched.
+                suffixes = (
+                    catalog_clause[match.end():].strip(" \"'「」『』（）()！？?!")
+                    for pattern in self._copurchase_metric_patterns.values()
+                    for match in pattern.finditer(catalog_clause)
+                )
+                if any(
+                    suffix in {"", "嗎", "呢", "是多少", "有多少", "有哪些", "是什麼"}
+                    or self._copurchase_customer_suffix.fullmatch(suffix)
+                    for suffix in suffixes
+                ):
+                    continue
+                return clause
             candidates = self.catalog.search(catalog_clause, limit=10)["metrics"]
             if not candidates or not self._has_complete_catalog_match(
                 catalog_clause, candidates
@@ -986,6 +1054,10 @@ class CapabilityRegistry:
             masked_request = masked_request[:start] + marker + masked_request[end:]
             replacements.append((marker, original_separator))
 
+        if self._copurchase_metric_ids(masked_request):
+            masked_request = self._copurchase_after_pattern.sub(r"\1\2，", masked_request)
+            masked_request = self._copurchase_before_pattern.sub("，", masked_request)
+            masked_request = masked_request.replace("、", "，")
         clauses = self._clause_separator_pattern.split(masked_request)
         restored_clauses: list[str] = []
         for clause in clauses:

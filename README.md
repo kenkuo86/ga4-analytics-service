@@ -312,9 +312,10 @@ gcloud alpha services quota list \
 
 ## PoC deployment
 
-一般改動使用固定的部署腳本：
+先在 `.venv` 安裝 runtime 與測試依賴，再使用固定的部署腳本：
 
 ```bash
+.venv/bin/python -m pip install -r requirements.txt -r requirements-test.txt
 scripts/deploy_poc.sh
 ```
 
